@@ -1,0 +1,19 @@
+# Golden Questions Dataset
+
+This file contains test questions with expected correct answer contexts.
+Used to evaluate RAG retrieval quality.
+
+## Questions
+
+```jsonl
+{"id":"q1","query":"What is RAG?","gold_contexts":["Retrieval-Augmented Generation (RAG) is a technique that enhances LLM outputs by retrieving relevant documents before generating responses."]}
+{"id":"q2","query":"How does vector search work?","gold_contexts":["Vector search converts text into high-dimensional embeddings and finds nearest neighbors using cosine similarity or Euclidean distance."]}
+{"id":"q3","query":"What is pgvector?","gold_contexts":["pgvector is a PostgreSQL extension that adds vector similarity search capabilities, supporting IVFFlat and HNSW indexes."]}
+{"id":"q4","query":"Explain chunking strategies","gold_contexts":["Chunking strategies include fixed-size sliding windows, sentence-based splitting, paragraph-based splitting, and recursive character splitting."]}
+{"id":"q5","query":"What is a hallucination in LLMs?","gold_contexts":["Hallucination occurs when an LLM generates factually incorrect or unsupported information not present in its training data or retrieval context."]}
+{"id":"q6","query":"How do embeddings work?","gold_contexts":["Embeddings are dense vector representations of text where semantically similar texts map to nearby points in the vector space."]}
+{"id":"q7","query":"What is hybrid search?","gold_contexts":["Hybrid search combines keyword-based retrieval (BM25) with vector similarity search to improve recall for both exact matches and semantic similarity."]}
+{"id":"q8","query":"Explain cosine similarity","gold_contexts":["Cosine similarity measures the cosine of the angle between two vectors, ranging from -1 to 1, with 1 indicating identical direction."]}
+{"id":"q9","query":"What is a citation in RAG?","gold_contexts":["A citation in RAG is a reference to the source document or chunk that supports an LLM's generated answer, enabling users to verify factual claims."]}
+{"id":"q10","query":"How to evaluate RAG systems?","gold_contexts":["RAG systems are evaluated on retrieval quality (hit rate, MRR), answer groundedness, citation accuracy, faithfulness, and relevance."]}
+```
