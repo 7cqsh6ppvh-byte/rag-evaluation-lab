@@ -15,7 +15,7 @@ Every RAG tutorial shows how to stuff documents into a vector store and get answ
 
 RAG Evaluation Lab exists to close that gap. It provides a structured evaluation harness with golden question datasets, automated scoring functions, and markdown report generation — making it possible to compare chunking strategies, retrieval methods, and generation configurations with hard numbers instead of vibes.
 
-This is part of a [multi-project AI infrastructure portfolio](../workspace-map.md). It consumes documents from the [Document Intelligence Pipeline](../document-intelligence-pipeline/) and its evaluation patterns feed into the [Personal Knowledge Base OS](../personal-knowledge-base-os/).
+This is part of a [multi-project AI infrastructure portfolio](https://github.com/FishRaposo/operator-shared-core/blob/main/docs/workspace-map.md). It consumes documents from the [Document Intelligence Pipeline](https://github.com/FishRaposo/document-intelligence-pipeline) and its evaluation patterns feed into the [Personal Knowledge Base OS](https://github.com/FishRaposo/personal-knowledge-base-os).
 
 ## What It Demonstrates
 
