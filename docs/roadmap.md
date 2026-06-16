@@ -1,26 +1,32 @@
-# Project Roadmap - RAG Evaluation Lab
+# Roadmap — RAG Evaluation Lab
 
-This document outlines the milestones and roadmap of the RAG Evaluation Lab.
+## Milestone 1: Evaluation harness (Done)
 
----
+- Real embedding-backed retrieval over `shared_core.vectorstore` (in-memory + pgvector).
+- Ingestion pipeline: chunk (`shared_core.docparse`) → SHA-256 dedup → embed → index.
+- Three registered judges (retrieval hit rate, answer groundedness, citation coverage) wrapping preserved golden baselines.
+- Golden-question runner with aggregate metrics and `shared_core.llmmetrics` cost/latency.
+- Strategy comparison (A/B diff of the same goldens under two configs).
+- CI regression gate (`rag-eval-gate`, non-zero exit on metric drop) + saved baseline.
+- Run persistence (DB-by-default with in-memory fallback) + alembic migration.
+- Full API (`/ingest`, `/query`, `/eval/run[/async]`, `/eval/results[/{id}]`, `/eval/compare`), Celery worker, comprehensive offline tests, and docs.
 
-## Milestone 1: Metrics & Evaluation Harness (Completed)
-- **Vector Storage Core**: Ingestion and indexing pipeline backing pgvector distance queries.
-- **Metric Definitions**: Structured hit-rate scoring, citation coverage metrics, and groundedness checks.
-- **Evaluation Runner**: Executing query evaluation runs over a structured "golden question" dataset.
-- **Resource Profiling**: Track generation latency and cost per answer.
+## Milestone 2: Richer metrics & judging (Next)
 
----
+- **LLM-as-judge groundedness** — opt-in, behind a fixed rubric prompt, treated as untrusted output; consensus across providers for bias control.
+- **MRR / NDCG** — rank-aware retrieval metrics beyond binary hit rate.
+- **Faithfulness / relevance** — sentence-level claim support scoring.
+- **Per-question drift** — wire `shared_core.evaljudge.DriftDetector` for per-result regression alongside the aggregate gate.
 
-## Milestone 2: Strategy Comparisons & CI Gates (Planned)
-- **Side-by-Side Comparator**: A visualization tool allowing users to compare different chunk sizes (e.g., 256 vs 512 tokens) and distance metrics (e.g., cosine vs L2).
-- **Markdown / HTML Report Exporter**: Automatically generate comprehensive reports detailing performance differentials, cost per token, and hallucination rates.
-- **CI Build Gates**: Integrate evaluation checks directly into GitHub Actions, failing PR builds if evaluation scores drop below baseline criteria.
-- **Interactive Evaluation Playground**: Web dashboard where developers can query the RAG system and inspect chunk origins and evaluator scores in real-time.
+## Milestone 3: Advanced retrieval (Future)
 
----
+- **Hybrid retrieval (RRF)** — combine BM25 full-text with vector search via reciprocal rank fusion.
+- **Re-ranking** — second-stage cross-encoder re-ranker (opt-in, keyed).
+- **More chunkers** — recursive/character splitters, overlap sweeps as first-class comparison axes.
 
-## Milestone 3: Advanced Retrieval & Bootstrapping (Future)
-- **Hybrid Retrieval (RRF)**: Implement hybrid search combining SQL BM25 (full-text index) and pgvector semantic search using Reciprocal Rank Fusion.
-- **Synthetic Golden Dataset Bootstrapping**: Generate query-answer pairs automatically from raw ingested directories using LLM-bootstrapping pipelines.
-- **Dynamic Feedback Loop**: Automatically ingest failed production user queries (identified via LLM monitor) directly into the evaluation dataset.
+## Milestone 4: Scale & ecosystem (Future)
+
+- **Synthetic golden bootstrapping** — generate Q/gold-context pairs from raw corpora.
+- **Cost dashboards** — per-provider spend over time from the persisted telemetry.
+- **Portfolio integration** — ingest from document-intelligence-pipeline; feed failed production queries (from the LLM monitor) back into the golden set.
+- **Dashboard UI** — a later stage consumes the already-exposed API (no UI bundled here by design).

@@ -2,227 +2,130 @@
 
 ## System Overview
 
-RAG Evaluation Lab is a testing harness for quantifying the quality of Retrieval-Augmented Generation pipelines. Rather than deploying a production RAG system, it provides the instrumentation layer: ingest documents, chunk them, embed them, store vectors, retrieve against queries, generate answers, then score everything against golden question datasets with known-correct answers.
+RAG Evaluation Lab quantifies the quality of Retrieval-Augmented Generation pipelines. It is the *instrumentation* layer, not a production RAG service: ingest a corpus, chunk it, embed it, store vectors, retrieve against golden questions, generate grounded answers, and score retrieval hit rate, answer groundedness, and citation coverage — then compare strategies and gate CI on regressions.
 
-The system is designed as a pipeline of composable modules — each stage (ingestion, chunking, retrieval, generation, evaluation, reporting) is a separate Python module that can be tested, swapped, or configured independently. This modularity enables the core use case: comparing different configurations (chunk sizes, retrieval strategies, embedding models) against the same golden dataset and producing quantitative comparison reports.
+Every stage is a composable module so a configuration (chunk strategy, chunk size, top-k) can be swapped and re-evaluated against the same goldens. The whole system is **offline-first**: the default embedding provider is a deterministic hash fallback (no `torch`/`sentence-transformers`), the default vector store and eval store are in-memory, and the default answerer is deterministic — so tests, the demo, and the CI gate are fully reproducible. Real OpenAI/Anthropic generation and pgvector persistence activate when keys / a database are present, behind the same interfaces.
 
 ## Component Map
 
 | Module | File | Responsibility |
 |--------|------|----------------|
-| **API Layer** | `src/rag_lab/main.py` | FastAPI application, health endpoint, dependency initialization (DB, Redis) |
-| **Configuration** | `src/rag_lab/config.py` | `AppConfig` extending `shared_core.config.BaseAppConfig` — loads env vars |
-| **Error Handling** | `src/rag_lab/errors.py` | `application_error_handler` — converts `BaseApplicationError` to structured JSON |
-| **Retrieval** | `src/rag_lab/retrieval.py` | `MockVectorSearchEngine` — keyword-overlap scoring, returns ranked top-k results |
-| **Generation** | `src/rag_lab/generation.py` | `RAGAnswerGenerator` — synthesizes answers from retrieved contexts with citations |
-| **Evaluation** | `src/rag_lab/evals.py` | `calculate_retrieval_hit_rate()`, `calculate_answer_groundedness()` — scoring functions |
-| **Reporting** | `src/rag_lab/reports.py` | `EvaluationReporter` — generates markdown tables from eval run results |
-| **Background Tasks** | `src/rag_lab/worker.py` | Celery app configuration and task definitions |
-| **Shared Core** | `../shared-core/` | `DatabaseManager`, `RedisManager`, `setup_logging`, `BaseAppConfig`, `BaseApplicationError` |
-
-### Planned Modules (Not Yet Implemented)
-
-| Module | Planned Location | Responsibility |
-|--------|------------------|----------------|
-| **Ingestion** | `src/rag_lab/ingestion/` | Document loading from files, URLs, or document-intelligence-pipeline output |
-| **Chunking** | `src/rag_lab/chunking/` | Multiple strategies: fixed-size, sentence-boundary, recursive, sliding window |
-| **Embedding** | `src/rag_lab/embedding/` | OpenAI embedding API calls, batch embedding, dimension configuration |
-| **Golden Datasets** | `src/rag_lab/datasets/` | YAML-defined golden question sets with expected contexts and answers |
+| **API** | `main.py` | FastAPI app; lifespan DB probe selects the persistence backend; all endpoints |
+| **Config** | `config.py` | `AppConfig(BaseAppConfig)` |
+| **Errors** | `errors.py` | Re-exports `application_error_handler` |
+| **Retrieval** | `retrieval.py` | `VectorSearchEngine` — embeds via `shared_core.embeddings`, stores/searches via `shared_core.vectorstore`; `MockVectorSearchEngine` back-compat alias |
+| **Ingestion** | `ingestion.py` | `IngestionPipeline` / `chunk_documents` — chunk → SHA-256 dedup → embed → index |
+| **Evaluation** | `evals.py` | Golden baseline functions + registered `Judge` subclasses |
+| **Generation** | `generation.py` | `RAGAnswerGenerator` — offline extractive + LLM path; records `shared_core.llmmetrics` |
+| **Runner** | `runner.py` | `GoldenRunner`, `RetrievalConfig`, `compare_strategies`, dataset loaders |
+| **Gate** | `gate.py` | `check_regression` / `save_baseline` / `load_baseline` |
+| **Reporting** | `reports.py` | `EvaluationReporter` |
+| **Persistence** | `models.py`, `store.py`, `db.py` | `EvalRunRow`, in-memory + DB stores, availability probe |
+| **Worker** | `worker.py` | Celery app + `run_evaluation_task` / importable `run_evaluation_pipeline` |
+| **CLI** | `cli.py` | `rag-eval-gate` entrypoint |
 
 ## Data Flow
 
 ```mermaid
 sequenceDiagram
-    participant User
-    participant API as FastAPI (main.py)
-    participant Ret as MockVectorSearchEngine
-    participant Gen as RAGAnswerGenerator
-    participant Eval as evals.py
-    participant Rpt as EvaluationReporter
-
-    Note over User,Rpt: Current Demo Flow (run_demo.py)
-
-    User->>Ret: Initialize with corpus docs
-    User->>User: Define golden question set
-    
-    loop For each golden question
-        User->>Ret: query(text, k=2)
-        Ret->>Ret: Score each doc by word overlap
-        Ret-->>User: Top-k ranked results [{content, score}]
-        
-        User->>Gen: generate_answer(query, retrieved_contexts)
-        Gen->>Gen: Concatenate context, extract citation snippets
-        Gen-->>User: {answer, citations[]}
-        
-        User->>Eval: calculate_retrieval_hit_rate(retrieved, gold_contexts)
-        Eval-->>User: hit_rate (0.0 - 1.0)
-        
-        User->>Eval: calculate_answer_groundedness(answer, retrieved)
-        Eval-->>User: groundedness (0.0 - 1.0)
-    end
-
-    User->>Rpt: generate_report(all_results)
-    Rpt-->>User: Markdown table string
-```
-
-### Planned Data Flow (Full Implementation)
-
-```mermaid
-sequenceDiagram
     participant Client
     participant API as FastAPI
-    participant Ingest as Ingestion Module
-    participant Chunk as Chunking Strategy
-    participant Embed as Embedding API
-    participant PGV as pgvector
-    participant Ret as Vector Search
-    participant Gen as LLM Generation
-    participant Eval as Eval Scoring
-    participant DB as PostgreSQL
-    participant Worker as Celery Worker
+    participant Ing as IngestionPipeline
+    participant Eng as VectorSearchEngine
+    participant Store as VectorStore
+    participant Gen as RAGAnswerGenerator
+    participant Run as GoldenRunner
+    participant Judge as evaljudge Judges
+    participant ES as EvalStore
 
-    Note over Client,Worker: Ingestion Path
-    Client->>API: POST /ingest {document}
-    API->>Worker: dispatch ingestion task
-    Worker->>Ingest: load document
-    Ingest->>Chunk: split into chunks
-    Chunk->>Embed: generate embeddings
-    Embed->>PGV: store vectors + metadata
+    Note over Client,ES: Ingestion
+    Client->>API: POST /ingest {documents}
+    API->>Ing: chunk_text → dedup → embed
+    Ing->>Store: add_many(vectors)
 
-    Note over Client,Worker: Evaluation Path
-    Client->>API: POST /eval/run {golden_dataset_id}
-    API->>Worker: dispatch eval run
-    loop For each golden question
-        Worker->>Ret: vector similarity search
-        PGV-->>Ret: top-k chunks
-        Worker->>Gen: generate answer from chunks
-        Worker->>Eval: score hit_rate, groundedness, citations
+    Note over Client,ES: Query
+    Client->>API: POST /query {query, k}
+    API->>Eng: embed(query) → cosine top-k
+    Eng->>Store: query(vector, top_k)
+    Store-->>Eng: ranked hits
+    Eng->>Gen: generate_answer(query, chunks)
+    Gen-->>API: answer + citations + telemetry
+
+    Note over Client,ES: Evaluation
+    Client->>API: POST /eval/run {queries, config}
+    API->>Run: run(goldens, config)
+    loop per golden question
+        Run->>Eng: retrieve top-k
+        Run->>Gen: generate answer
+        Run->>Judge: retrieval_hit_rate / answer_groundedness / citation_coverage
     end
-    Worker->>DB: persist eval results
-    Client->>API: GET /eval/report/{run_id}
-    API-->>Client: markdown report
+    Run-->>API: EvalRun (metrics + llmmetrics cost/latency)
+    API->>ES: save_run(payload)
+    Client->>API: GET /eval/results/{id}
+    API-->>Client: persisted run
 ```
+
+## Retrieval & Embeddings
+
+`VectorSearchEngine` is the real retrieval core:
+
+- **Embedding** — `shared_core.embeddings.get_embedding_provider(offline=True)` returns `HashFallbackProvider`: a deterministic sha256 → seeded, L2-normalized 384-d vector. With `OPENAI_API_KEY` set (and `offline=False`), it returns `OpenAIEmbeddingProvider` instead — no code change at call sites.
+- **Storage / search** — `shared_core.vectorstore.get_vector_store` returns `InMemoryVectorStore` (cosine over a dict) offline, or `PgVectorStore` (pgvector `<=>` operator) when a `DatabaseManager` is supplied. `query` embeds the question and returns top-k by cosine similarity.
+- **Chunk identity** — each chunk id is `"{doc_key}::chunk-{i}"` derived from the document's `id`/`source`, so chunks from documents sharing a `source` never collide in the store (a subtle but load-bearing correctness detail — the store keys by id).
+
+## Judges & Golden Baselines
+
+`evals.py` has two layers:
+
+1. **Golden baseline functions** — `calculate_retrieval_hit_rate`, `calculate_answer_groundedness`, `calculate_citation_coverage` preserve exact original numeric behavior. Golden-output tests in `test_evals.py` pin their values.
+2. **Judges** — `RetrievalHitRateJudge`, `AnswerGroundednessJudge`, `CitationCoverageJudge` are `shared_core.evaljudge.Judge` subclasses registered in the shared registry. They wrap the baselines and reuse `CitationJudge` for marker presence, producing the *same numbers* through the uniform `JudgeResult` interface. Tests assert judge score == baseline value, so swapping in the shared judges can never silently drift scores.
 
 ## Storage Model
 
-### Current State
-
-No database tables are defined yet. The `DatabaseManager` from shared-core is initialized in `main.py` and used only for the health check (`SELECT 1`).
-
-### Planned Schema
+`EvalRunRow` (`models.py`) persists one row per run: strategy, aggregate metrics, cost/latency summary, the strategy config (JSON), and the full run payload (JSON). The schema is provisioned by `alembic/versions/0001_initial_eval_runs.py`.
 
 ```sql
--- Document chunks with vector embeddings
-CREATE TABLE chunks (
-    id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    document_id UUID NOT NULL,
-    content     TEXT NOT NULL,
-    chunk_index INTEGER NOT NULL,
-    strategy    VARCHAR(50) NOT NULL,      -- 'fixed_500', 'sentence', 'recursive_1000'
-    embedding   vector(1536),              -- pgvector column (OpenAI text-embedding-3-small)
-    token_count INTEGER,
-    created_at  TIMESTAMPTZ DEFAULT NOW()
-);
-
-CREATE INDEX ON chunks USING ivfflat (embedding vector_cosine_ops) WITH (lists = 100);
-
--- Golden question datasets
-CREATE TABLE golden_questions (
-    id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    dataset_name    VARCHAR(100) NOT NULL,
-    query           TEXT NOT NULL,
-    gold_contexts   JSONB NOT NULL,        -- array of expected context strings
-    expected_answer TEXT,
-    metadata        JSONB DEFAULT '{}'
-);
-
--- Evaluation run results
 CREATE TABLE eval_runs (
-    id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    dataset_name    VARCHAR(100) NOT NULL,
-    chunk_strategy  VARCHAR(50),
-    retrieval_k     INTEGER DEFAULT 5,
-    started_at      TIMESTAMPTZ DEFAULT NOW(),
-    completed_at    TIMESTAMPTZ,
-    status          VARCHAR(20) DEFAULT 'running'
-);
-
--- Per-question eval scores
-CREATE TABLE eval_scores (
-    id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    run_id              UUID REFERENCES eval_runs(id),
-    question_id         UUID REFERENCES golden_questions(id),
-    retrieval_hit_rate  FLOAT,
-    answer_groundedness FLOAT,
-    citation_coverage   FLOAT,
-    hallucination_flag  BOOLEAN,
-    latency_ms          INTEGER,
-    cost_usd            FLOAT,
-    retrieved_chunks    JSONB,
-    generated_answer    TEXT
+    id                    VARCHAR(36) PRIMARY KEY,
+    strategy              VARCHAR(100) NOT NULL,
+    questions             INTEGER NOT NULL,
+    avg_hit_rate          FLOAT NOT NULL,
+    avg_groundedness      FLOAT NOT NULL,
+    avg_citation_coverage FLOAT NOT NULL,
+    estimated_cost_usd    FLOAT NOT NULL,
+    avg_latency_ms        FLOAT NOT NULL,
+    config                JSON NOT NULL,
+    payload               JSON NOT NULL,
+    created_at            TIMESTAMPTZ NOT NULL,
+    updated_at            TIMESTAMPTZ NOT NULL
 );
 ```
+
+`InMemoryEvalStore` and `DatabaseEvalStore` implement the same `save_run` / `list_runs` / `get_run` interface, so the API behaves identically regardless of backend.
+
+## Database Availability Probe
+
+`db.check_db()` lazily builds a `DatabaseManager`, runs `SELECT 1`, and creates tables. On any failure (driver missing, server unreachable) it logs a warning and leaves `db_available = False`, so `build_store()` returns the in-memory store. The probe runs in the FastAPI lifespan and in the Celery worker, giving DB persistence by default with a graceful in-memory fallback for tests/demos.
 
 ## Background Jobs
 
-### Current Implementation
-
-`worker.py` configures a Celery app connected to Redis as both broker and result backend. It contains only a placeholder task (`sample_background_task`).
-
-```python
-celery_app = Celery(config.APP_NAME, broker=config.REDIS_URL, backend=config.REDIS_URL)
-```
-
-Configuration: JSON serialization, UTC timezone.
-
-### Planned Tasks
-
-| Task | Description | Trigger |
-|------|-------------|---------|
-| `run_evaluation` | Execute a full eval run against a golden dataset | `POST /eval/run` |
-| `ingest_document` | Chunk, embed, and store a document | `POST /ingest` |
-| `batch_embed` | Generate embeddings for a batch of chunks | Internal (called by ingestion) |
-| `generate_comparison_report` | Compare metrics across multiple eval runs | `POST /eval/compare` |
+`worker.py` builds the Celery app via `shared_core.tasks.create_celery_app` and is importable with no broker. `run_evaluation_task` runs the full golden pipeline and persists the result via the active store; `run_evaluation_pipeline` is the pure, broker-free helper that the task and tests call directly.
 
 ## External Dependencies
 
-| Service | Purpose | Current Status |
-|---------|---------|----------------|
-| **PostgreSQL 16 (pgvector)** | Vector storage + relational metadata | Docker Compose, health-checked |
-| **Redis 7** | Celery broker + result backend | Docker Compose, health-checked |
-| **OpenAI API** | Embedding generation (`text-embedding-3-small`) | Env var defined, not yet called |
-| **Anthropic API** | Optional alternate LLM for generation | Env var defined, not yet called |
-| **shared-core** | Config, database, Redis, logging, errors | Installed as editable package |
+| Service | Purpose | Default behavior |
+|---------|---------|------------------|
+| PostgreSQL 16 (pgvector) | Vector + run persistence | Optional; probed, falls back to in-memory |
+| Redis 7 | Celery broker / backend | Optional; only contacted for async runs |
+| OpenAI API | Real embeddings + generation | Optional; offline hash fallback otherwise |
+| Anthropic API | Real generation | Optional |
+| shared-core | config/db/redis/logging/errors/embeddings/vectorstore/evaljudge/docparse/llmmetrics/tasks | Editable dependency |
 
 ## Failure Handling
 
-### Current Error Propagation
+- `application_error_handler` converts any `BaseApplicationError` to structured JSON. Invalid chunk strategies raise a typed `ValidationError` → 400.
+- The health endpoint catches DB/Redis failures independently and reports `degraded` rather than crashing.
+- Generation's LLM path records errors into telemetry and falls back to the offline extractive answer rather than raising to the caller.
+- The DB store rolls back and re-raises on write failure; the worker's persistence is best-effort (a persistence failure does not fail the eval).
 
-```mermaid
-graph LR
-    ERR["BaseApplicationError raised"] --> HANDLER["application_error_handler()"]
-    HANDLER --> JSON["JSONResponse {error, message, status}"]
-    
-    DBFAIL["DB connection fails"] --> HEALTH["health_check()"]
-    HEALTH --> DEG["status: degraded"]
-    
-    REDISFAIL["Redis ping fails"] --> HEALTH
-```
-
-The `application_error_handler` in `errors.py` catches any `BaseApplicationError` (from shared-core) and returns a structured JSON response with the error code, message, and HTTP status code. Database and Redis failures are caught independently in the health endpoint — neither causes a crash; they set `status: "degraded"`.
-
-### Gaps
-
-- No retry logic on embedding API calls (planned)
-- No circuit breaker for external LLM calls (planned)
-- No dead letter queue for failed Celery tasks
-- Retrieval engine does not raise on empty results — returns empty list silently
-
-## Security Boundaries
-
-See [security.md](security.md) for detailed analysis. Key boundaries:
-
-- **Trusted zone**: Application code, shared-core, PostgreSQL, Redis (all local Docker)
-- **Semi-trusted zone**: Documents ingested for evaluation (could contain adversarial content)
-- **Untrusted zone**: External LLM API responses (could hallucinate citations or inject content)
-- **Network boundary**: API server on port 8000 (no auth currently), PostgreSQL on 5432, Redis on 6379 — all exposed on localhost only via Docker
+See [failure-modes.md](failure-modes.md) for the full catalogue.

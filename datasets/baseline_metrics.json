@@ -1,0 +1,7 @@
+{
+  "metrics": {
+    "avg_hit_rate": 0.4,
+    "avg_groundedness": 0.807266,
+    "avg_citation_coverage": 1.0
+  }
+}

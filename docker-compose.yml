@@ -31,7 +31,39 @@ services:
       timeout: 5s
       retries: 5
 
+  # FastAPI backend. The Dockerfile copies sibling `shared-core/` + `rag-evaluation-lab/`,
+  # so the build context is the parent directory.
+  api:
+    build:
+      context: ..
+      dockerfile: rag-evaluation-lab/Dockerfile
+    container_name: raglab_api
+    ports:
+      - "8000:8000"
+    environment:
+      DATABASE_URL: postgresql+psycopg://postgres:postgres@postgres:5432/postgres
+      REDIS_URL: redis://redis:6379/0
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # Next.js dashboard. Talks to the API service; falls back to bundled demo data when
+  # the API is unreachable (see frontend/README.md "Demo mode").
+  web:
+    build:
+      context: ./frontend
+      target: dev
+    container_name: raglab_web
+    ports:
+      - "3000:3000"
+    environment:
+      # Browser-side requests use the host-published API port.
+      NEXT_PUBLIC_API_URL: http://localhost:8000
+    depends_on:
+      - api
+
 volumes:
   pgdata:
   redisdata:
-:

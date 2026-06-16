@@ -1,0 +1,4 @@
+Generic single-database configuration for rag-evaluation-lab.
+
+The database is optional: the service runs fully offline with an in-memory eval store.
+These migrations provision the `eval_runs` table when PostgreSQL is configured.

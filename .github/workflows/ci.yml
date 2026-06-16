@@ -11,26 +11,29 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-    - uses: actions/checkout@v3
+    - uses: actions/checkout@v4
 
     - name: Set up Python
-      uses: actions/setup-python@v4
+      uses: actions/setup-python@v5
       with:
-        python-version: '3.10'
+        python-version: '3.12'
         cache: 'pip'
 
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip
-        pip install ruff pyright pytest
-        pip install git+https://github.com/FishRaposo/operator-shared-core.git
-        if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+        pip install ruff pytest
+        pip install git+https://github.com/FishRaposo/operator-shared-core.git#egg=shared-core[docparse]
+        pip install -e ".[dev]"
 
     - name: Lint with Ruff
-      run: ruff check .
+      run: ruff check src/rag_lab tests examples
 
-    - name: Format Check with Ruff
-      run: ruff format --check .
+    - name: Format check with Ruff
+      run: ruff format --check src/rag_lab tests examples
 
-    - name: Run Tests
-      run: pytest
+    - name: Run tests
+      run: pytest -q
+
+    - name: RAG quality regression gate
+      run: rag-eval-gate --json

@@ -1,19 +1,39 @@
-def test_health_endpoint():
-    from unittest.mock import MagicMock, patch
+"""End-to-end integration test of the full RAG evaluation flow (offline)."""
 
-    mock_db = MagicMock()
-    mock_redis = MagicMock()
-    mock_redis.ping.return_value = True
+from rag_lab.gate import check_regression
+from rag_lab.generation import RAGAnswerGenerator
+from rag_lab.ingestion import IngestionPipeline
+from rag_lab.retrieval import VectorSearchEngine
+from rag_lab.runner import GoldenRunner, RetrievalConfig
+from rag_lab.store import InMemoryEvalStore
 
-    with (
-        patch("rag_lab.main.db_manager", mock_db),
-        patch("rag_lab.main.redis_manager", mock_redis),
-    ):
-        from fastapi.testclient import TestClient
-        from rag_lab.main import app
 
-        with TestClient(app) as client:
-            response = client.get("/health")
-            assert response.status_code == 200
-            assert response.json()["service"] == "rag-evaluation-lab"
-            assert "dependencies" in response.json()
+def test_full_pipeline_ingest_query_eval_persist_gate(goldens, corpus):
+    """Ingest -> query -> evaluate -> persist -> regression-gate in one flow."""
+    # 1. Ingest the corpus into a real vector search engine.
+    engine = VectorSearchEngine(offline=True)
+    ingest_result = IngestionPipeline(engine).ingest(corpus)
+    assert ingest_result.indexed == engine.count() > 0
+
+    # 2. Ad-hoc retrieval + generation.
+    retrieved = engine.query("How does vector search work?", k=3)
+    assert retrieved
+    answer = RAGAnswerGenerator().generate_answer("vector search", retrieved)
+    assert answer["citations"]
+
+    # 3. Full golden-question evaluation.
+    run = GoldenRunner().run(
+        goldens, config=RetrievalConfig(name="semantic"), documents=corpus
+    )
+    assert run.metrics["questions"] == 10
+
+    # 4. Persist the run and read it back.
+    store = InMemoryEvalStore()
+    run_id = store.save_run(run.to_dict())
+    fetched = store.get_run(run_id)
+    assert fetched["payload"]["metrics"] == run.metrics
+
+    # 5. Regression gate against the run's own metrics passes (no drop).
+    gate = check_regression(run.metrics, run.metrics, threshold=0.05)
+    assert gate.passed is True
+    assert gate.exit_code == 0

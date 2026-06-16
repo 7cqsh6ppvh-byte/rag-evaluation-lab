@@ -1,69 +1,57 @@
 # Design Decisions
 
-This document registers the key architectural choices made during the development of RAG Evaluation Lab. Each decision follows ADR (Architecture Decision Record) format.
+Key architectural choices, in lightweight ADR form. These describe the system as built.
 
-## Decision 1: Use of Shared Core Utilities
+## ADR-1: Offline-first, real-when-keyed
 
-- **Context**: Every project in the showcase portfolio needs boilerplate code for database connections, logging configuration, error handling, and schema validation. Duplicating this across 12 repositories creates drift and multiplies bug surface area.
-- **Options**:
-  1. Duplicate the utilities inside each repository.
-  2. Implement a local package `shared-core` that projects depend on via `pip install -e ../shared-core`.
-- **Choice**: Option 2.
-- **Tradeoff**: Increases alignment across repos and ensures a single bug-fix location. However, requires installing `shared-core` locally before working on any child repository, and the relative-path install breaks in isolated CI environments (GitHub Actions). For RAG Evaluation Lab specifically, shared-core provides `DatabaseManager` (for pgvector connections), `RedisManager` (for Celery broker), `setup_logging` (for structured eval run logging), and `BaseAppConfig` (which `AppConfig` extends).
+- **Context**: The lab must run and be tested with no database, no API keys, and no network — yet still exercise real retrieval/generation when configured.
+- **Choice**: Every external dependency has a deterministic offline default behind the same interface as its real counterpart. Embeddings default to `HashFallbackProvider`; the vector store defaults to `InMemoryVectorStore`; generation defaults to a deterministic extractive answerer (and the LLM path takes a `mocked_response` short-circuit, mirroring `llm-cost-latency-monitor/sdk.py`); persistence defaults to an in-memory store via a DB-availability probe.
+- **Tradeoff**: Offline embeddings are not semantically meaningful (see ADR-3), so offline retrieval quality is lower than with real embeddings. The payoff is that the entire test suite, demo, and CI gate are fully reproducible with zero infrastructure and zero spend.
 
-## Decision 2: Docker Compose for Local Isolation
+## ADR-2: Reuse shared-core, do not re-mock
 
-- **Context**: RAG Evaluation Lab requires PostgreSQL with the pgvector extension for vector storage and Redis for the Celery task broker. Developers need these running locally during development and evaluation runs.
-- **Options**:
-  1. Rely on host-installed Postgres and Redis.
-  2. Configure `docker-compose.yml` for isolated container setups.
-- **Choice**: Option 2, using `pgvector/pgvector:pg16` and `redis:7-alpine`.
-- **Tradeoff**: High reproducibility, zero dependency pollution on host machine. Takes slightly more disk space for Docker volumes. The pgvector extension is pre-installed in the image — no manual `CREATE EXTENSION vector` needed in most cases.
+- **Context**: Retrieval, embeddings, chunking, judging, cost math, and persistence are needed — all of which exist in `shared-core`.
+- **Choice**: Build on `shared_core.{vectorstore, embeddings, docparse, evaljudge, llmmetrics, pricing, database, tasks, testing}` rather than reimplementing. The project owns only the *composition* (ingestion pipeline, runner, gate, stores, API).
+- **Tradeoff**: A version coupling to shared-core, in exchange for one bug-fix location and consistent numeric behavior across the portfolio. Heavy ML deps (`torch`, `sentence-transformers`) are deliberately avoided.
 
-## Decision 3: Golden Question Datasets for Evaluation
+## ADR-3: Real vector retrieval, deterministic offline embeddings
 
-- **Context**: RAG systems are notoriously hard to evaluate without ground truth. You can measure latency and cost mechanically, but retrieval quality and answer correctness require knowing what the *right* answer should be. The alternative — LLM-as-judge — is expensive, non-deterministic, and introduces circular dependency (using an LLM to evaluate an LLM).
-- **Options**:
-  1. Use LLM-as-judge for all quality metrics (RAGAS-style).
-  2. Define golden question datasets with known-correct contexts and expected answers, score retrieval and generation against them deterministically.
-  3. Hybrid: golden datasets for retrieval metrics, LLM-as-judge for generation quality.
-- **Choice**: Option 2 for MVP, with Option 3 as a future enhancement. The current `run_demo.py` defines a `golden_set` with `query` and `gold_contexts` fields, and `calculate_retrieval_hit_rate()` checks whether gold contexts appear in retrieved results using string containment.
-- **Tradeoff**: Golden datasets require upfront curation effort and only evaluate what you've explicitly defined. However, they produce deterministic, reproducible scores — critical for CI regression gates and strategy comparisons. LLM-as-judge can be added later for nuanced generation quality without replacing the golden dataset approach for retrieval metrics.
+- **Context**: The original code used a character-overlap "cosine proxy" — not real retrieval. We want genuine cosine-similarity search but no heavy ML deps offline.
+- **Choice**: `VectorSearchEngine` embeds via `shared_core.embeddings` and stores/searches via `shared_core.vectorstore` (cosine). Offline, `HashFallbackProvider` gives deterministic sha256-seeded vectors; with `OPENAI_API_KEY`, real embeddings are used with no call-site change.
+- **Tradeoff**: Hash vectors are near-orthogonal, so offline ranking leans on lexical signal and hit rate over the bundled corpus is ~0.40 — honest and reproducible, not a ceiling. Documented as a known limitation.
 
-## Decision 4: pgvector Over Dedicated Vector Databases
+## ADR-4: Judges wrap preserved golden baselines
 
-- **Context**: Embedding storage requires a vector similarity search engine. Dedicated solutions like Pinecone, Weaviate, Milvus, or Qdrant offer optimized indexing and managed hosting. PostgreSQL with pgvector adds vector capabilities to a standard relational database.
-- **Options**:
-  1. Pinecone (managed, cloud-only).
-  2. Weaviate or Qdrant (self-hosted, dedicated vector DB).
-  3. PostgreSQL + pgvector (vector search as a Postgres extension).
-- **Choice**: Option 3. The `docker-compose.yml` uses `pgvector/pgvector:pg16`.
-- **Tradeoff**: pgvector is not the fastest option for billion-scale datasets, but RAG Evaluation Lab operates on curated evaluation corpora (hundreds to thousands of documents, not millions). The key advantage: relational metadata (eval run results, golden questions, chunk strategies) lives in the same database as the vectors. No cross-database joins or dual-write consistency problems. pgvector's `ivfflat` and `hnsw` indexes are sufficient for evaluation-scale workloads. Also: one fewer Docker service to manage.
+- **Context**: We want the uniform `shared_core.evaljudge.Judge` interface, but must not let a refactor silently change scores.
+- **Choice**: Keep `calculate_retrieval_hit_rate` / `calculate_answer_groundedness` / `calculate_citation_coverage` verbatim as the numeric source of truth, and implement `RetrievalHitRateJudge` / `AnswerGroundednessJudge` / `CitationCoverageJudge` as thin wrappers registered in the shared registry (reusing `CitationJudge` for marker presence). Golden-output tests assert judge score == baseline value.
+- **Tradeoff**: Slight duplication (function + judge), bought back by a hard guarantee against score drift.
 
-## Decision 5: Multiple Chunking Strategies as First-Class Comparisons
+## ADR-5: Deterministic golden datasets over LLM-as-judge
 
-- **Context**: Chunk size and overlap are the single largest lever on RAG retrieval quality, yet most tutorials hardcode a single strategy. The evaluation lab needs to answer questions like "does 500-token chunks with 50-token overlap outperform 1000-token chunks with no overlap for this corpus?"
-- **Options**:
-  1. Pick one "good enough" chunking strategy and hardcode it.
-  2. Implement a `ChunkingStrategy` interface and allow multiple implementations, storing chunks tagged with their strategy name in the database.
-- **Choice**: Option 2. The planned schema tags each chunk with a `strategy` field (e.g., `'fixed_500'`, `'sentence'`, `'recursive_1000'`), enabling side-by-side eval runs that differ only in chunking strategy.
-- **Tradeoff**: More complex ingestion (same document stored multiple times with different chunk boundaries), higher storage costs, and evaluation runs must be parameterized by strategy. But this is exactly the point of an evaluation lab — the complexity is the value.
+- **Context**: RAG quality needs ground truth; LLM-as-judge is non-deterministic, costly, and circular.
+- **Choice**: Golden question/gold-context pairs scored by mechanical metrics. LLM-as-judge is roadmap, not MVP.
+- **Tradeoff**: Golden sets require curation and only measure what's defined, but produce the deterministic, reproducible scores a CI regression gate requires.
 
-## Decision 6: Separate Evaluation Scoring from Generation
+## ADR-6: Strategy comparison as a first-class operation
 
-- **Context**: In many RAG implementations, evaluation logic is mixed into the generation pipeline — checking retrieval quality inside the same function that generates answers. This makes it impossible to evaluate retrieval independently of generation, or to swap out generation models without rewriting eval code.
-- **Options**:
-  1. Inline evaluation checks in `RAGAnswerGenerator.generate_answer()`.
-  2. Separate `evals.py` module with standalone scoring functions that operate on retrieval results and generated answers independently.
-- **Choice**: Option 2. `calculate_retrieval_hit_rate(retrieved, gold_references)` and `calculate_answer_groundedness(answer, retrieved)` are pure functions in `evals.py` that accept data and return scores — no dependency on the retrieval engine or generator.
-- **Tradeoff**: Requires passing intermediate results (retrieved chunks, generated answer) explicitly through the pipeline instead of evaluating inline. But this separation enables: (a) testing retrieval quality without running generation, (b) comparing generation models against the same retrieval results, (c) adding new metrics without touching generation code, (d) running eval scoring in parallel via Celery tasks.
+- **Context**: Chunk strategy/size is the biggest lever on retrieval quality; most pipelines hardcode one.
+- **Choice**: `RetrievalConfig` parameterizes the run; `compare_strategies` runs the *same* goldens under two configs and diffs per-metric scores, naming a winner. Exposed via `GET/POST /eval/compare`.
+- **Tradeoff**: Two full runs per comparison (more compute), but the diff is the core value of an eval lab.
 
-## Decision 7: Mock Vector Search for Offline Testing
+## ADR-7: CI regression gate at the aggregate-metric level
 
-- **Context**: During development, running evaluation cycles requires either a live pgvector database with pre-embedded documents, or a mock. Requiring full infrastructure for every test run slows development and makes CI harder.
-- **Options**:
-  1. Always require Docker + pgvector running for any evaluation.
-  2. Provide `MockVectorSearchEngine` that simulates retrieval with keyword matching, no embeddings needed.
-  3. Use SQLite with a vector extension for lightweight local testing.
-- **Choice**: Option 2. `MockVectorSearchEngine` takes an in-memory corpus, scores documents by counting word overlaps with the query, and returns ranked top-k results. The demo script (`run_demo.py`) uses this exclusively.
-- **Tradeoff**: The mock's keyword-overlap scoring behaves very differently from cosine similarity on real embeddings — tests that pass with the mock may fail with real vectors. This is acceptable because the mock's purpose is to validate the evaluation pipeline (scoring functions, report generation, golden dataset format), not to simulate realistic retrieval quality. When real pgvector search is implemented, the mock should be retained for fast unit tests and CI.
+- **Context**: A pipeline change that quietly drops hit rate should fail CI like a broken test.
+- **Choice**: `gate.check_regression` compares a run to a saved JSON baseline and returns a non-zero exit when any tracked metric drops by more than a threshold. Shipped as the `rag-eval-gate` CLI and a CI step. Complements `shared_core.evaljudge.DriftDetector` (per-result) with an aggregate-metric gate.
+- **Tradeoff**: A baseline must be curated and updated intentionally (`--update-baseline`); a stale baseline can mask or over-trigger. Threshold is configurable.
+
+## ADR-8: DB-by-default persistence with in-memory fallback
+
+- **Context**: Runs should persist in production but tests/demo must need no database.
+- **Choice**: A 2-second DB-availability probe (`db.check_db`) selects `DatabaseEvalStore` (SQLAlchemy, pgvector image) when reachable, else `InMemoryEvalStore`. Both implement the same interface; alembic provisions `eval_runs`.
+- **Tradeoff**: Two store implementations to keep in sync, verified by running the DB store against SQLite in tests.
+
+## ADR-9: Backward-compatible `MockVectorSearchEngine`
+
+- **Context**: Existing imports/tests reference `MockVectorSearchEngine`.
+- **Choice**: Retain it as a thin alias over the real `VectorSearchEngine` (offline) rather than deleting it.
+- **Tradeoff**: A slightly misleading name kept for compatibility; documented as an alias.

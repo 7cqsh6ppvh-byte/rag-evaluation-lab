@@ -7,58 +7,59 @@
 ![Celery](https://img.shields.io/badge/Celery-5.3%2B-37814A)
 ![License: MIT](https://img.shields.io/badge/License-MIT-yellow)
 
-**A testing harness that measures how well a Retrieval-Augmented Generation pipeline actually works — scoring retrieval accuracy, answer groundedness, citation coverage, latency, and cost across different chunking strategies and retrieval configurations.**
+**A measurement harness for Retrieval-Augmented Generation: it scores retrieval hit rate, answer groundedness, and citation coverage over a golden-question set, compares chunking/retrieval strategies head-to-head, and fails CI when quality regresses — all runnable offline with no database, no API keys, and no network.**
 
 ## Why This Exists
 
-Every RAG tutorial shows how to stuff documents into a vector store and get answers out. Almost none of them answer the harder questions: *Is the retriever returning the right chunks? Is the generated answer grounded in those chunks or hallucinated? Do the citations actually support the claims?* Without quantitative answers, you're guessing.
+Every RAG tutorial shows how to stuff documents into a vector store and get answers out. Almost none answer the harder questions: *Is the retriever returning the right chunks? Is the generated answer grounded in those chunks or hallucinated? Do the citations actually trace to real sources? Did my last change make any of that worse?* Without numbers, you're shipping on vibes.
 
-RAG Evaluation Lab exists to close that gap. It provides a structured evaluation harness with golden question datasets, automated scoring functions, and markdown report generation — making it possible to compare chunking strategies, retrieval methods, and generation configurations with hard numbers instead of vibes.
-
-This is part of a [multi-project AI infrastructure portfolio](https://github.com/FishRaposo/operator-shared-core/blob/main/docs/workspace-map.md). It consumes documents from the [Document Intelligence Pipeline](https://github.com/FishRaposo/document-intelligence-pipeline) and its evaluation patterns feed into the [Personal Knowledge Base OS](https://github.com/FishRaposo/personal-knowledge-base-os).
+RAG Evaluation Lab closes that gap. It runs a real retrieval pipeline (embed → store → cosine search), scores each golden question with composable judges, persists every run, diffs strategies, and exposes a CI regression gate that exits non-zero when a metric drops below a saved baseline. It is **offline-first**: the default embedding provider is a deterministic hash fallback (no `sentence-transformers`, no `torch`), the default store is in-memory, and the default generator is a deterministic extractive answerer — so the whole thing is reproducible in tests and CI. When API keys / a database are present, the same code path uses real OpenAI/Anthropic generation and pgvector persistence.
 
 ## What It Demonstrates
 
-- **RAG pipeline architecture** — ingestion → chunking → embedding → vector storage → retrieval → generation → evaluation, implemented as composable modules
-- **Evaluation design** — golden question sets with known-correct contexts, automated scoring for retrieval hit-rate and answer groundedness
-- **Vector search** — pgvector-backed similarity search with mock engine for offline testing (`MockVectorSearchEngine`)
-- **Chunking strategy comparison** — framework for evaluating different chunk sizes and overlap configurations against the same golden dataset
-- **Data quality thinking** — separation of eval metrics (hit rate, groundedness, citation count) from generation logic
-- **Cost & latency measurement** — infrastructure for tracking per-query cost and response time across evaluation runs
-- **Structured reporting** — `EvaluationReporter` generates markdown tables with per-query metric breakdowns
+- **Real retrieval, not a mock** — embeds the corpus with `shared_core.embeddings` and stores vectors in `shared_core.vectorstore` (`InMemoryVectorStore` offline, `PgVectorStore` when a DB is configured); retrieval is genuine cosine-similarity search.
+- **An ingestion pipeline** — corpus → `chunk_text` (fixed / semantic / structural) → SHA-256 dedup → embed → store, with provenance back to source documents.
+- **Evaluation as composable judges** — `retrieval_hit_rate`, `answer_groundedness`, and `citation_coverage` are `shared_core.evaljudge.Judge` subclasses registered in the shared registry, reusing `CitationJudge`/`SemanticMatchJudge`. The original scoring functions are preserved verbatim as **golden-output baselines** so scores can't silently drift.
+- **Strategy comparison** — run the *same* goldens under two retrieval configs (e.g. semantic vs fixed chunking) and diff the per-metric scores to see which retrieves better.
+- **A CI regression gate** — compares a run against a saved baseline and exits non-zero on a regression (`rag-eval-gate`), so quality is enforced like a test.
+- **Cost & latency reporting** — generation telemetry flows through `shared_core.llmmetrics` (tokens, USD cost, p50/p95 latency).
+- **Persistence with graceful fallback** — eval runs persist to PostgreSQL by default via a 2-second DB-availability probe, falling back to an in-memory store so tests and the demo need no database.
 
 ## Architecture
 
 ```mermaid
 graph TB
-    subgraph "Ingestion Layer"
-        DOCS["Document Source"] --> CHUNK["Chunking Module"]
-        CHUNK --> EMBED["Embedding Generator"]
+    subgraph Ingestion
+        DOCS["Documents / corpus"] --> CHUNK["chunk_text<br/>(fixed / semantic / structural)"]
+        CHUNK --> DEDUP["SHA-256 dedup"]
+        DEDUP --> EMBED["get_embedding_provider<br/>(hash fallback offline · OpenAI when keyed)"]
+        EMBED --> STORE["VectorStore<br/>(InMemory offline · pgvector when DB set)"]
     end
 
-    subgraph "Storage Layer"
-        EMBED --> PGV["pgvector / PostgreSQL"]
-        PGV --> IDX["Vector Index"]
+    subgraph "Query / Generation"
+        Q["Query"] --> RET["VectorSearchEngine<br/>cosine top-k"]
+        STORE --> RET
+        RET --> GEN["RAGAnswerGenerator<br/>(extractive offline · LLM when keyed)"]
+        GEN --> ANS["Answer + citations + telemetry"]
     end
 
-    subgraph "Query Pipeline"
-        Q["User Query"] --> RET["MockVectorSearchEngine"]
-        IDX --> RET
-        RET --> GEN["RAGAnswerGenerator"]
-        GEN --> ANS["Answer + Citations"]
+    subgraph "Evaluation"
+        GOLD["Golden questions (.jsonl)"] --> RUN["GoldenRunner"]
+        RET --> RUN
+        ANS --> RUN
+        RUN --> J1["RetrievalHitRateJudge"]
+        RUN --> J2["AnswerGroundednessJudge"]
+        RUN --> J3["CitationCoverageJudge"]
+        J1 & J2 & J3 --> AGG["EvalRun metrics + llmmetrics cost/latency"]
+        AGG --> CMP["compare_strategies (A/B diff)"]
+        AGG --> GATE["CI regression gate"]
     end
 
-    subgraph "Evaluation Pipeline"
-        GOLD["Golden Question Dataset"] --> EVAL["Eval Functions"]
-        ANS --> EVAL
-        RET --> EVAL
-        EVAL --> |"hit_rate, groundedness"| RPT["EvaluationReporter"]
-        RPT --> MD["Markdown Report"]
-    end
-
-    subgraph "Infrastructure"
-        REDIS["Redis"] --> CELERY["Celery Worker"]
-        CELERY --> |"background eval runs"| EVAL
+    subgraph "Persistence & API"
+        AGG --> EVALSTORE["EvalStore<br/>(InMemory offline · SQLAlchemy when DB set)"]
+        API["FastAPI:<br/>/ingest /query /eval/run<br/>/eval/results /eval/compare"] --> RUN
+        API --> EVALSTORE
+        WORKER["Celery worker<br/>run_evaluation_task"] --> RUN
     end
 ```
 
@@ -66,149 +67,114 @@ graph TB
 
 | Component | Choice | Rationale |
 |-----------|--------|-----------|
-| **API Framework** | FastAPI + Uvicorn | Async-ready, auto-generated OpenAPI docs, Pydantic validation |
-| **Vector Database** | PostgreSQL 16 + pgvector | Embeddings stored alongside relational metadata in one database |
-| **Cache / Broker** | Redis 7 | Celery task broker + result backend; future caching of embeddings |
-| **Task Queue** | Celery 5.3+ | Background evaluation runs and bulk ingestion jobs |
-| **Config** | pydantic-settings | Type-safe env var loading via `BaseAppConfig` → `AppConfig` |
-| **ORM** | SQLAlchemy 2.0+ | Session management via `shared_core.database.DatabaseManager` |
-| **Logging** | Loguru (via shared-core) | Structured JSON logging with service name tagging |
-| **Lint / Format** | ruff | E, W, F, I, C, B rules; 88-char lines; double quotes |
-| **Type Checking** | pyright | Basic mode, targets Python 3.10 |
-| **Testing** | pytest | FastAPI TestClient for endpoint tests |
+| **API Framework** | FastAPI + Uvicorn | Async-ready, auto OpenAPI, Pydantic validation |
+| **Retrieval** | `shared_core.vectorstore` + `shared_core.embeddings` | One interface for in-memory (offline) and pgvector (prod) |
+| **Chunking** | `shared_core.docparse.chunk_text` | Fixed / semantic / structural strategies, shared across the workspace |
+| **Judges** | `shared_core.evaljudge` | Uniform `JudgeResult`; reuses `CitationJudge`/`SemanticMatchJudge` |
+| **Cost / latency** | `shared_core.llmmetrics` | Token, USD, and p50/p95/p99 latency aggregation |
+| **Vector DB** | PostgreSQL 16 + pgvector | Embeddings beside relational metadata (optional) |
+| **Broker / Queue** | Redis 7 + Celery 5.3 | Async evaluation runs |
+| **Persistence** | SQLAlchemy 2.0 + Alembic | `eval_runs` table; migrations in `alembic/` |
+| **Config** | pydantic-settings | `BaseAppConfig` → `AppConfig` |
+| **Lint / Test** | ruff + pytest | E,W,F,I,C,B; 88-char; FastAPI TestClient |
 
 ## Local Setup
 
 ```bash
-# 1. Clone the portfolio (if you haven't already)
-cd "Showcase Projects"
-
-# 2. Start infrastructure
 cd rag-evaluation-lab
+
+# Offline-first: no DB, no keys, no network needed.
+python -m venv .venv && source .venv/bin/activate     # Windows: .venv\Scripts\activate
+pip install -e ../shared-core[docparse] numpy
+pip install -e ".[dev]"
+
+# (optional) real persistence + providers
 docker compose up -d          # PostgreSQL (pgvector) + Redis
+pip install -e ".[db,llm]"
+cp .env.example .env          # set DATABASE_URL / OPENAI_API_KEY when you want them
+alembic upgrade head          # provision the eval_runs table
 
-# 3. Install dependencies (shared-core must be installed first)
-make install                   # pip install -e ../shared-core && pip install -r requirements.txt
-
-# 4. Configure environment
-cp .env.example .env           # Edit DATABASE_URL, REDIS_URL, API keys as needed
-
-# 5. Run the API server
-make dev                       # uvicorn on 0.0.0.0:8000 with hot-reload
-
-# 6. Verify it works
+# run the API
+make dev                      # uvicorn on 0.0.0.0:8000
 curl http://localhost:8000/health
 ```
 
 ## Demo
 
-The demo (`examples/run_demo.py`) runs a full evaluation cycle without external dependencies:
-
 ```bash
-make demo
+make demo            # python examples/run_demo.py — offline, deterministic, exits 0
 ```
 
-**What it does:**
-
-1. Creates a two-document corpus (Hermes agent framework, ClickHouse telemetry)
-2. Initializes `MockVectorSearchEngine` with the corpus
-3. Runs two golden questions through retrieval → generation → evaluation
-4. Scores each query for `hit_rate` and `groundedness`
-5. Generates a markdown evaluation report table
-
-**Expected output:**
+The demo walks the entire flow: ingest the sample corpus, run an ad-hoc RAG query, evaluate all 10 golden questions (hit rate / groundedness / citation coverage), compare semantic vs fixed chunking, and run the CI regression gate against the shipped baseline. Sample output:
 
 ```
---- Executing RAG Eval Lab Golden Tests ---
-# RAG Evaluation Run Report
+--- 3. Golden-question evaluation (semantic chunking) ---
+# RAG Evaluation Run: semantic
+- Avg hit rate: 0.400
+- Avg groundedness: 0.807
+- Avg citation coverage: 1.000
 
-| Query | Hit Rate | Groundedness | Citations |
-|---|---|---|---|
-| Tell me about Hermes approvals | 1.00 | 0.92 | 1 |
-| What database is used for telemetry logs? | 1.00 | 0.88 | 2 |
+--- 4. Strategy comparison: semantic vs fixed ---
+winner: semantic
+
+--- 5. CI regression gate (vs saved baseline) ---
+gate passed: True (exit_code=0)
 ```
 
 ## Tests
 
 ```bash
-make test
+make test            # pytest — 117 tests, all offline (no DB / Redis / keys / network)
 ```
 
-Current test coverage (`tests/test_core.py`):
-
-- **`test_health_endpoint`** — Verifies the `/health` endpoint returns 200, correct service name (`rag-evaluation-lab`), and a `dependencies` object with database/redis status
-
-Planned test expansion:
-
-- Unit tests for `calculate_retrieval_hit_rate` edge cases (empty gold set, partial matches)
-- Unit tests for `calculate_answer_groundedness` (short answers, zero-overlap answers)
-- Integration tests for `MockVectorSearchEngine.query()` ranking correctness
-- End-to-end evaluation pipeline tests using golden datasets
-- Report format validation tests
+Coverage spans every core module: chunking + ingestion (`test_ingestion.py`), embedding-backed retrieval over the vector store (`test_retrieval.py`), each judge with **golden-output regression cases** (`test_evals.py`), the golden runner + strategy comparison (`test_runner.py`), the CI gate (`test_gate.py`), in-memory **and** SQLite-backed run persistence (`test_store.py`), the Celery worker task with no broker (`test_worker.py`), generation incl. the mocked-LLM telemetry path (`test_generation.py`), reporting (`test_reports.py`), every API endpoint success + error (`test_api.py`), the CLI gate (`test_cli.py`), and an end-to-end integration flow (`test_core.py`).
 
 ## API Reference
 
-### `GET /health`
-
-Returns service health including database and Redis connectivity.
-
-```json
-{
-  "status": "healthy",
-  "service": "rag-evaluation-lab",
-  "dependencies": {
-    "database": "online",
-    "redis": "online"
-  }
-}
-```
-
-Status is `"degraded"` when either dependency is offline.
-
-**Planned endpoints:**
-
 | Method | Path | Description |
 |--------|------|-------------|
-| `POST` | `/ingest` | Ingest and chunk a document into the vector store |
-| `POST` | `/query` | Run a retrieval + generation query |
-| `POST` | `/eval/run` | Execute an evaluation run against a golden dataset |
-| `GET` | `/eval/results/{run_id}` | Retrieve evaluation results for a specific run |
-| `GET` | `/eval/report/{run_id}` | Get a markdown-formatted evaluation report |
-| `GET` | `/eval/compare` | Compare metrics across multiple eval runs |
+| `POST` | `/ingest` | Chunk, embed, and index documents into the retrieval engine |
+| `POST` | `/query` | Retrieve top-k chunks and generate a grounded answer (`use_llm` / `mocked_response` optional) |
+| `POST` | `/eval/run` | Run the golden questions through the full pipeline; persists by default |
+| `POST` | `/eval/run/async` | Dispatch an evaluation run to the Celery worker (requires a broker) |
+| `GET` | `/eval/results` | List persisted run summaries (newest first) |
+| `GET` | `/eval/results/{id}` | Full payload of one persisted run (404 if unknown) |
+| `GET` | `/eval/compare` | Compare the bundled goldens under two built-in chunk strategies |
+| `POST` | `/eval/compare` | Compare two caller-supplied configs over supplied goldens/corpus |
+| `GET` | `/health` | Service health; reports DB/Redis status (degraded + DB offline in offline mode) |
+
+Everything a dashboard needs (run history, per-question judge breakdowns, deltas, cost/latency) is returned as JSON — no UI is bundled by design.
+
+## CLI
+
+```bash
+rag-eval-gate                    # run goldens over the sample corpus, gate vs baseline (exit 1 on regression)
+rag-eval-gate --strategy fixed   # evaluate a different chunking strategy
+rag-eval-gate --update-baseline  # overwrite datasets/baseline_metrics.json with this run
+rag-eval-gate --json             # machine-readable output for CI
+```
 
 ## Configuration
 
-Key environment variables (from `.env.example`):
-
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `APP_NAME` | `rag-evaluation-lab` | Service identifier in logs and health checks |
-| `ENV` | `development` | Environment mode (`development`, `staging`, `production`) |
-| `DEBUG` | `true` | Enables Uvicorn hot-reload and verbose logging |
-| `LOG_LEVEL` | `INFO` | Loguru log level |
-| `DATABASE_URL` | `postgresql+psycopg://...` | PostgreSQL connection string (pgvector-enabled) |
-| `REDIS_URL` | `redis://localhost:6379/0` | Redis connection for Celery broker + cache |
-| `OPENAI_API_KEY` | — | Required for embedding generation and LLM-based eval scoring |
-| `ANTHROPIC_API_KEY` | — | Optional alternate LLM provider for generation |
+| `APP_NAME` | `rag-evaluation-lab` | Service identifier in logs / health |
+| `LOG_LEVEL` | `INFO` | Loguru level |
+| `DATABASE_URL` | `postgresql+psycopg://...` | Postgres (pgvector); probed with a 2s timeout, falls back to in-memory |
+| `REDIS_URL` | `redis://localhost:6379/0` | Celery broker + result backend |
+| `OPENAI_API_KEY` | — | Enables real OpenAI embeddings + generation when set |
+| `ANTHROPIC_API_KEY` | — | Enables real Anthropic generation when set |
 
 ## Known Limitations
 
-1. **Mock retrieval only** — `MockVectorSearchEngine` uses naive keyword matching (word overlap scoring), not actual vector similarity. Real pgvector queries are not implemented yet.
-2. **No real embeddings** — The current pipeline does not call any embedding API. Documents are matched by string containment, not semantic similarity.
-3. **Simplistic groundedness** — `calculate_answer_groundedness` counts word overlaps between the answer and retrieved contexts. Words shorter than 4 characters are automatically counted as matches, which inflates the score.
-4. **No chunking module** — Document chunking (fixed-size, sentence-based, recursive) is planned but not yet implemented. The demo uses pre-chunked documents.
-5. **No persistence of eval runs** — Evaluation results are generated in-memory and printed. No database storage or run-over-run comparison exists yet.
-6. **Template worker** — The Celery worker (`worker.py`) contains only a placeholder `sample_background_task`. Evaluation runs are not yet dispatched as background tasks.
-7. **Single health endpoint** — The API exposes only `/health`; no ingestion, query, or evaluation endpoints exist yet.
+1. **Offline embeddings are deterministic, not semantic.** `HashFallbackProvider` produces stable but near-orthogonal vectors, so offline retrieval ranks correctly on lexical signal more than meaning. With `OPENAI_API_KEY` set the pipeline uses real embeddings and hit rate rises accordingly. Offline hit rate over the bundled corpus (~0.40) is the honest, reproducible baseline — not a ceiling.
+2. **Groundedness is a lexical heuristic.** `calculate_answer_groundedness` counts answer/source word overlap (short words always count). It is a cheap proxy, kept as a stable golden baseline; an LLM-as-judge groundedness scorer is on the roadmap.
+3. **Async runs need a broker.** `/eval/run/async` requires Redis; the synchronous `/eval/run` and the worker's importable task helper work with no broker.
+4. **No frontend.** By design — the API exposes all data a dashboard would render.
 
 ## Roadmap
 
-See [docs/roadmap.md](docs/roadmap.md) for the phased build plan. In summary:
-
-- **MVP (Current)** — Skeleton with mock retrieval, basic eval functions, demo script, health endpoint
-- **Phase 1: Display-Ready** — Real pgvector search, chunking strategies, golden dataset YAML format, full eval API endpoints, markdown report generation
-- **Phase 2: Showcase** — Multi-strategy comparison, hybrid retrieval, CI eval regression gates, evaluation dashboard
-- **Future** — LLM-as-judge scoring, RAGAS integration, cost tracking per provider, export to document-intelligence-pipeline
+See [docs/roadmap.md](docs/roadmap.md) and [docs/EXECUTION_PLAN.md](docs/EXECUTION_PLAN.md). Highlights: LLM-as-judge groundedness, hybrid (BM25 + vector) retrieval, MRR/NDCG metrics, per-provider cost dashboards, and export of eval runs to the broader portfolio.
 
 ## License
 

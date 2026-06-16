@@ -2,142 +2,73 @@
 
 ## What This Is
 
-RAG Evaluation Lab is a testing harness for measuring the quality of Retrieval-Augmented Generation pipelines. It scores retrieval accuracy (did the right chunks come back?), answer groundedness (is the answer actually supported by retrieved context?), and citation coverage (do the citations reference real sources?). Currently at skeleton stage with mock retrieval, basic eval functions, a runnable demo, and a health-check API. The next phase adds real pgvector search, chunking strategies, golden dataset management, and full evaluation API endpoints.
+RAG Evaluation Lab measures the quality of Retrieval-Augmented Generation pipelines: retrieval hit rate (did the right chunks come back?), answer groundedness (is the answer supported by retrieved context?), and citation coverage (do the citations trace to real sources?). It runs real embedding-backed retrieval, scores goldens with `shared_core.evaljudge` judges, persists runs, compares retrieval strategies, and gates CI on regressions. It is **offline-first**: everything runs and tests with no database, no API keys, and no network. Real OpenAI/Anthropic + pgvector paths activate when keys / a DB are present.
 
 ## Commands
 
 Run from `rag-evaluation-lab/`:
 
 ```bash
-make install          # pip install -e ../shared-core && pip install -r requirements.txt
+make install          # pip install -e ../shared-core[docparse] && pip install -e ".[dev]"
 make dev              # python src/rag_lab/main.py (uvicorn on port 8000)
-make test             # pytest
-make lint             # ruff check .
-make format           # ruff format .
-make typecheck        # pyright src/
-make docker-up        # docker compose up -d (PostgreSQL pgvector + Redis)
-make docker-down      # docker compose down
-make demo             # python examples/run_demo.py
-make clean            # remove __pycache__, .pytest_cache, etc.
+make test             # pytest (117 tests, fully offline)
+make lint             # ruff check src/rag_lab tests examples
+make format           # ruff format src/rag_lab tests examples
+make demo             # python examples/run_demo.py (exits 0)
+make eval / make gate # rag-eval-gate (CI regression gate)
+make migrate          # alembic upgrade head (requires a DB)
+make worker           # celery -A rag_lab.worker worker
+make docker-up        # docker compose up -d (pgvector + Redis)
 ```
 
-**Order matters:** `make install` first — it installs shared-core as an editable package.
+**Order matters:** `make install` first — shared-core is an editable dependency.
 
 ## Entry Point
 
-`src/rag_lab/main.py` — FastAPI application.
-
-- Imports: `AppConfig` from `rag_lab.config`, `application_error_handler` from `rag_lab.errors`
-- Shared-core: `setup_logging`, `DatabaseManager`, `RedisManager`, `BaseApplicationError`
-- Creates `FastAPI(title="rag-evaluation-lab", version="0.1.0")`
-- Registers global exception handler for `BaseApplicationError`
-- Single endpoint: `GET /health` — checks database and Redis connectivity
-- Runs via: `uvicorn.run("rag_lab.main:app", host="0.0.0.0", port=8000, reload=config.DEBUG)`
+`src/rag_lab/main.py` — FastAPI app with a lifespan DB-availability probe (`rag_lab.db.check_db`) that selects the persistence backend (PostgreSQL when reachable, else in-memory). Endpoints: `/ingest`, `/query`, `/eval/run`, `/eval/run/async`, `/eval/results`, `/eval/results/{id}`, `/eval/compare` (GET + POST), `/health`.
 
 ## Source Modules
 
 | File | Purpose |
 |------|---------|
-| `src/rag_lab/__init__.py` | Package marker, docstring only |
-| `src/rag_lab/main.py` | FastAPI app, health endpoint, DB/Redis init |
-| `src/rag_lab/config.py` | `AppConfig(BaseAppConfig)` — extends shared-core config, sets `APP_NAME = "rag-evaluation-lab"` |
-| `src/rag_lab/errors.py` | `application_error_handler()` — converts `BaseApplicationError` to JSON responses |
-| `src/rag_lab/retrieval.py` | `MockVectorSearchEngine` — keyword-overlap scoring against an in-memory corpus, returns top-k results |
-| `src/rag_lab/generation.py` | `RAGAnswerGenerator` — stub that concatenates retrieved context into an answer with citation snippets |
-| `src/rag_lab/evals.py` | `calculate_retrieval_hit_rate()` — checks if gold contexts appear in retrieved results; `calculate_answer_groundedness()` — word-overlap groundedness score |
-| `src/rag_lab/reports.py` | `EvaluationReporter` — generates markdown table reports from eval run results |
-| `src/rag_lab/worker.py` | Celery app with `sample_background_task()` placeholder |
+| `config.py` | `AppConfig(BaseAppConfig)` — sets `APP_NAME` |
+| `errors.py` | Re-exports `application_error_handler` from shared-core |
+| `retrieval.py` | `VectorSearchEngine` — embeds via `shared_core.embeddings`, stores/searches via `shared_core.vectorstore`; `MockVectorSearchEngine` is a back-compat alias |
+| `ingestion.py` | `IngestionPipeline` / `chunk_documents` — corpus → `chunk_text` → SHA-256 dedup → embed → store |
+| `evals.py` | Golden baselines (`calculate_*`) **and** registered judges (`RetrievalHitRateJudge`, `AnswerGroundednessJudge`, `CitationCoverageJudge`) |
+| `generation.py` | `RAGAnswerGenerator` — offline extractive answer + `generate_answer_llm` (mocked_response short-circuit → LLMClientFactory → graceful fallback), records `shared_core.llmmetrics` |
+| `runner.py` | `GoldenRunner`, `RetrievalConfig`, `compare_strategies`, dataset loaders |
+| `gate.py` | `check_regression` / `save_baseline` / `load_baseline` — CI regression gate |
+| `reports.py` | `EvaluationReporter` — per-question table + full run report (metrics + cost/latency) |
+| `models.py` | `EvalRunRow` ORM (shared-core `Base` + UUID/timestamp mixins) |
+| `store.py` | `InMemoryEvalStore` + `DatabaseEvalStore` (same interface) |
+| `db.py` | DB-availability probe (bounded by `DB_POOL_TIMEOUT`) + `build_store` fallback |
+| `worker.py` | Celery app via `create_celery_app`; `run_evaluation_task` + importable `run_evaluation_pipeline` |
+| `cli.py` | `rag-eval-gate` entrypoint (run goldens + regression gate) |
 
-## Docker Services
+## Datasets
 
-From `docker-compose.yml`:
+| Path | Purpose |
+|------|---------|
+| `datasets/golden_questions.jsonl` | 10 golden Q/gold-context pairs |
+| `datasets/sample_corpus/*.md` | Sample corpus (markdown, parsed offline) |
+| `datasets/baseline_metrics.json` | Saved metric baseline for the CI gate |
 
-| Service | Image | Port | Purpose |
-|---------|-------|------|---------|
-| `postgres` | `pgvector/pgvector:pg16` | 5432 | Vector storage + relational metadata |
-| `redis` | `redis:7-alpine` | 6379 | Celery broker + result backend |
+## Shared-Core Usage
 
-Container names use `template_` prefix (inherited from template, should be renamed to `rag_lab_`).
+`config` (BaseAppConfig), `errors`, `logging`, `redis`, `health`, `database` (Base/DatabaseManager/mixins), `tasks` (create_celery_app), `embeddings` (get_embedding_provider, HashFallbackProvider, cosine_similarity), `vectorstore` (InMemoryVectorStore, PgVectorStore, get_vector_store), `docparse` (chunk_text, ChunkStrategy, compute_hash, get_parser), `evaljudge` (Judge, JudgeResult, register_judge, get_judge, CitationJudge), `llmmetrics` (LLMMetrics), `pricing` (calculate_cost), `llm` (LLMClientFactory), `testing` (MockDatabase, MockRedisClient). Do **not** re-mock what shared-core provides; do **not** add `sentence-transformers`/`torch`.
 
-## Layout
+## Tests
 
-```
-rag-evaluation-lab/
-├── .env.example              # Environment variable template
-├── .github/workflows/ci.yml  # CI: ruff check, ruff format --check, pytest
-├── docker-compose.yml        # pgvector + Redis
-├── Makefile                  # Standard targets
-├── pyproject.toml            # Project metadata (description still template placeholder)
-├── pyrightconfig.json        # Pyright basic mode, Python 3.10
-├── pytest.ini                # testpaths = tests, verbose
-├── requirements.txt          # fastapi, uvicorn, pydantic, httpx, sqlalchemy, redis, celery, pyyaml, loguru
-├── ruff.toml                 # E,W,F,I,C,B rules; line-length 88; double quotes
-├── src/rag_lab/
-│   ├── __init__.py
-│   ├── main.py               # FastAPI app entry
-│   ├── config.py             # AppConfig
-│   ├── errors.py             # Error handler
-│   ├── retrieval.py          # MockVectorSearchEngine
-│   ├── generation.py         # RAGAnswerGenerator
-│   ├── evals.py              # Scoring functions
-│   ├── reports.py            # EvaluationReporter
-│   └── worker.py             # Celery worker
-├── tests/
-│   └── test_core.py          # Health endpoint test
-├── examples/
-│   └── run_demo.py           # Full eval cycle demo
-└── docs/
-    ├── architecture.md
-    ├── design-decisions.md
-    ├── failure-modes.md
-    ├── roadmap.md
-    └── security.md
-```
+`tests/` — `test_ingestion`, `test_retrieval`, `test_evals` (golden-output regression), `test_runner`, `test_gate`, `test_store` (in-memory + SQLite), `test_worker`, `test_generation`, `test_reports`, `test_api` (every endpoint), `test_cli`, `test_core` (integration). All offline via `shared_core.testing` mocks and SQLite. `conftest.py` provides `goldens`, `corpus`, `sample_corpus_docs`, `mock_db`, `mock_redis` fixtures.
 
 ## Current State
 
-**Skeleton with functional evaluation primitives.** The project has:
-
-- ✅ Working health endpoint with DB + Redis checks
-- ✅ Mock vector search engine (keyword-overlap, not real embeddings)
-- ✅ Two eval scoring functions (hit rate, groundedness)
-- ✅ Answer generator stub with citation extraction
-- ✅ Markdown report generator
-- ✅ Runnable demo script with golden question set
-- ✅ Celery worker infrastructure (placeholder task only)
-- ❌ No real pgvector queries or embedding generation
-- ❌ No chunking module
-- ❌ No API endpoints beyond `/health`
-- ❌ No persistent eval run storage
-- ❌ `pyproject.toml` description is still template placeholder
-
-## Key Dependencies
-
-Beyond shared-core (`config`, `database`, `errors`, `logging`, `redis`):
-
-| Package | Purpose |
-|---------|---------|
-| `celery>=5.3.0` | Background evaluation task execution |
-| `sqlalchemy>=2.0.0` | Database session management (via shared-core `DatabaseManager`) |
-| `redis>=5.0.0` | Celery broker connection |
-| `pyyaml>=6.0.0` | Future: golden dataset definition files |
-| `httpx>=0.24.0` | Future: embedding API and LLM API calls |
-| `loguru>=0.7.0` | Structured logging (via shared-core `setup_logging`) |
-
-**Not yet in requirements.txt but needed for full implementation:**
-
-- `pgvector` — Python bindings for pgvector similarity search
-- `openai` — Embedding generation (text-embedding-3-small/large)
-- `tiktoken` — Token counting for chunking strategies
-- `numpy` — Cosine similarity calculations
+Fully implemented MVP: real retrieval, ingestion, judges, persistence (DB + in-memory), strategy comparison, CI gate, cost/latency reporting, full API, Celery worker, alembic migrations, comprehensive tests, and docs. Offline-first throughout.
 
 ## When to Update This File
 
-- When adding ingestion, chunking, or embedding modules to `src/rag_lab/`
-- When new API endpoints are added beyond `/health`
-- When `MockVectorSearchEngine` is replaced with real pgvector queries
-- When golden dataset YAML format is defined
-- When new eval metrics are added to `evals.py`
-- When the Celery worker gets real evaluation tasks
-- When `pyproject.toml` description is updated from template placeholder
-- When Docker Compose container names are changed from `template_` prefix
+- New modules / endpoints / judges / metrics
+- Changes to the DB probe or store interface
+- New datasets or baseline format changes
+- New shared-core modules adopted

@@ -1,16 +1,26 @@
+# Core service dependencies (offline-first; runs with no DB / Redis / API keys).
 fastapi>=0.100.0
 uvicorn>=0.22.0
 pydantic>=2.0.0
 pydantic-settings>=2.0.0
 httpx>=0.24.0
-pytest>=7.0.0
 loguru>=0.7.0
 sqlalchemy>=2.0.0
 redis>=5.0.0
 celery>=5.3.0
 pyyaml>=6.0.0
-psycopg[binary]>=3.1.0
 alembic>=1.13.0
+
+# Production persistence (pgvector + Postgres driver) — optional, used when a DB is set.
+psycopg[binary]>=3.1.0
 pgvector>=0.2.0
+
+# Real LLM / embedding providers — optional, used only when API keys are present.
 openai>=1.0.0
-tiktoken>=0.5.0
+
+# Faster vector math (the offline hash-fallback embeddings need no heavy deps).
+numpy>=1.24.0
+
+# Test / lint tooling.
+pytest>=7.0.0
+ruff>=0.1.0
