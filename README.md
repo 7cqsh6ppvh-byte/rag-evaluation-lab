@@ -179,3 +179,6 @@ See [docs/roadmap.md](docs/roadmap.md) and [docs/EXECUTION_PLAN.md](docs/EXECUTI
 ## License
 
 MIT — see [LICENSE](LICENSE).
+---
+
+Built by [Vinícius Raposo](https://fishraposo.github.io) — more work, and contact for fixed-price engagements.
