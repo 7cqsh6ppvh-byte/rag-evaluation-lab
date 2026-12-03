@@ -83,18 +83,18 @@ graph TB
 ```bash
 cd rag-evaluation-lab
 
-# Offline-first: no DB, no keys, no network needed.
+## Offline-first: no DB, no keys, no network needed.
 python -m venv .venv && source .venv/bin/activate     # Windows: .venv\Scripts\activate
 pip install -e ../shared-core[docparse] numpy
 pip install -e ".[dev]"
 
-# (optional) real persistence + providers
+## (optional) real persistence + providers
 docker compose up -d          # PostgreSQL (pgvector) + Redis
 pip install -e ".[db,llm]"
 cp .env.example .env          # set DATABASE_URL / OPENAI_API_KEY when you want them
 alembic upgrade head          # provision the eval_runs table
 
-# run the API
+## run the API
 make dev                      # uvicorn on 0.0.0.0:8000
 curl http://localhost:8000/health
 ```
@@ -109,7 +109,7 @@ The demo walks the entire flow: ingest the sample corpus, run an ad-hoc RAG quer
 
 ```
 --- 3. Golden-question evaluation (semantic chunking) ---
-# RAG Evaluation Run: semantic
+## RAG Evaluation Run: semantic
 - Avg hit rate: 0.400
 - Avg groundedness: 0.807
 - Avg citation coverage: 1.000
